@@ -137,6 +137,8 @@ python scripts/run_etl.py --start 114S1 --end 114S1 --skip-backup
 | 3 | 每一季都失敗（含目標縣市沒有資料）；不跑備份，避免把好的備份輪掉 |
 | 2 | 參數錯誤 |
 
+exit 0 且這次有備份（含 `--backup-only`）時，會 touch `~/.claude/logs/job-ok/com.tw-realestate.etl`；TonyClaude 的 health_check 看它的修改時間判斷排程備份有沒有成功。exit 非 0 或 `--skip-backup` 都不碰；touch 失敗只記 log，不影響 exit code。
+
 ### 刪除資料
 
 ```bash

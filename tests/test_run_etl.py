@@ -10,6 +10,7 @@ Live download test: RUN_NETWORK_TESTS=1 python -m pytest tests/test_run_etl.py -
 
 import logging
 import os
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -78,6 +79,7 @@ class FakeConn:
 @pytest.fixture
 def etl_env(tmp_path, monkeypatch):
     """Point every path at tmp_path and stub the DB; return the backup call list."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))  # main() touches ~/.claude/logs/job-ok on success
     monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
     monkeypatch.setattr(config, "LOG_DIR", tmp_path / "logs")
     monkeypatch.setattr(config, "BACKUP_DIR", tmp_path / "backups")
@@ -171,6 +173,87 @@ def test_main_no_target_city_rows_exits_nonzero_without_backup(etl_env, monkeypa
 
     assert run_etl.main() == run_etl.EXIT_ALL_FAILED
     assert etl_env == []
+
+
+# ------------------------------------------------------------------
+# main(): job-ok record read by TonyClaude health_check (TW_RealEstate_ETL#12)
+# ------------------------------------------------------------------
+
+LAUNCHD_PLIST = Path(__file__).resolve().parent.parent / "launchd" / "com.tw-realestate.etl.plist"
+OLD_MTIME = 1_700_000_000
+
+
+def _job_ok_file() -> Path:
+    # The reader looks the file up by launchd label, so take the name from the plist.
+    # Regex, not plistlib: the template's comment contains "--", which expat rejects.
+    label = re.search(r"<key>Label</key>\s*<string>(.+?)</string>", LAUNCHD_PLIST.read_text(encoding="utf-8"))[1]
+    return Path(os.environ["HOME"]) / ".claude" / "logs" / "job-ok" / label
+
+
+def _old_job_ok_file() -> Path:
+    """A record left by an earlier successful run."""
+    path = _job_ok_file()
+    path.parent.mkdir(parents=True)
+    path.touch()
+    os.utime(path, (OLD_MTIME, OLD_MTIME))
+    return path
+
+
+def _stub_current_pipeline(monkeypatch):
+    monkeypatch.setattr(run_etl, "download_current", lambda: None)
+    monkeypatch.setattr(run_etl, "process_current", lambda: {"d_a": object()})
+    monkeypatch.setattr(run_etl, "_load_dataframes", lambda dataframes, season, conn, is_current=False: dict(OK))
+
+
+def test_main_success_creates_job_ok_file(etl_env, monkeypatch):
+    _stub_current_pipeline(monkeypatch)
+    monkeypatch.setattr(sys, "argv", ["run_etl.py", "--city", "D,J,O"])  # the installed LaunchAgent's arguments
+
+    assert run_etl.main() == run_etl.EXIT_OK
+    assert _job_ok_file().is_file()
+
+
+def test_main_backup_only_success_refreshes_job_ok_file(etl_env, monkeypatch):
+    path = _old_job_ok_file()
+    monkeypatch.setattr(sys, "argv", ["run_etl.py", "--backup-only"])
+
+    assert run_etl.main() == run_etl.EXIT_OK
+    assert path.stat().st_mtime > OLD_MTIME
+
+
+@pytest.mark.parametrize("case, argv, expected", [
+    ("partial", ["--start", "114S1", "--end", "114S2"], run_etl.EXIT_PARTIAL_FAILURE),
+    ("all_failed", ["--start", "114S2", "--end", "114S2"], run_etl.EXIT_ALL_FAILED),
+    ("backup_failed", ["--start", "114S1", "--end", "114S1"], run_etl.EXIT_PARTIAL_FAILURE),
+    # Exit 0, but no backup was made: the reader would take the record as "backed up".
+    ("no_backup", ["--start", "114S1", "--end", "114S1", "--skip-backup"], run_etl.EXIT_OK),
+])
+def test_main_without_full_success_leaves_job_ok_file_alone(etl_env, monkeypatch, case, argv, expected):
+    def fake_download(season):
+        if season == "114S2":
+            raise RuntimeError("Downloaded file for 114S2 is not a valid ZIP.")
+
+    def broken_backup():
+        raise RuntimeError("pg_dump failed (rc=1)")
+
+    _stub_season_pipeline(monkeypatch, download=fake_download)
+    if case == "backup_failed":
+        monkeypatch.setattr(run_etl, "backup_database", broken_backup)
+    path = _old_job_ok_file()
+    monkeypatch.setattr(sys, "argv", ["run_etl.py", *argv])
+
+    assert run_etl.main() == expected
+    assert path.stat().st_mtime == OLD_MTIME
+
+
+def test_main_job_ok_write_failure_is_logged_and_keeps_exit_zero(etl_env, monkeypatch, caplog):
+    home = Path(os.environ["HOME"])
+    home.mkdir()
+    (home / ".claude").write_text("a file, so mkdir below it fails")
+    monkeypatch.setattr(sys, "argv", ["run_etl.py", "--backup-only"])
+
+    assert run_etl.main() == run_etl.EXIT_OK
+    assert "job-ok" in caplog.text
 
 
 # ------------------------------------------------------------------
@@ -315,7 +398,6 @@ def test_live_download_season(tmp_path, monkeypatch):
 
 def _like(pattern: str, value: str) -> bool:
     """Minimal PostgreSQL LIKE (% and _, backslash escape) for checking patterns without a DB."""
-    import re
     regex, chars = "", iter(pattern)
     for ch in chars:
         if ch == "\\":
