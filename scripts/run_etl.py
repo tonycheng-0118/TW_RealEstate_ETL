@@ -19,6 +19,9 @@ Exit codes:
        An uncaught error (e.g. DB unreachable) also exits 1, without a backup.
     3  every season failed; backup skipped so a good backup is not rotated out
     2  invalid arguments (argparse)
+
+Exit 0 with a backup made also touches ~/.claude/logs/job-ok/com.tw-realestate.etl;
+TonyClaude's health_check reads its mtime as "last successful backup".
 """
 
 import argparse
@@ -75,6 +78,9 @@ EXIT_ALL_FAILED = 3
 # etl_log file_name prefix for current-period loads. Keeps them from marking
 # the season's own file as loaded, so the full seasonal ZIP still loads later.
 CURRENT_LOG_PREFIX = "current/"
+
+# Must equal the Label in launchd/com.tw-realestate.etl.plist: health_check looks the file up by label.
+JOB_LABEL = "com.tw-realestate.etl"
 
 
 def setup_logging():
@@ -226,6 +232,16 @@ def etl_exit_code(overall: dict) -> int:
     return EXIT_PARTIAL_FAILURE
 
 
+def mark_job_ok() -> None:
+    """Touch the job-ok record. Never raises: a failed touch must not fail a good run."""
+    try:
+        path = Path.home() / ".claude" / "logs" / "job-ok" / JOB_LABEL
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    except Exception as e:
+        logger.error("Could not write job-ok record: %s", e, exc_info=True)
+
+
 def main() -> int:
     """CLI entry point."""
     parser = argparse.ArgumentParser(
@@ -305,6 +321,9 @@ def main() -> int:
         except Exception as e:
             logger.error("Backup failed: %s", e, exc_info=True)
             exit_code = exit_code or EXIT_PARTIAL_FAILURE
+        # Inside this branch on purpose: --skip-backup also exits 0 but backs up nothing.
+        if exit_code == EXIT_OK:
+            mark_job_ok()
 
     logger.info("TW_RealEstate_ETL finished at %s (exit %d)", datetime.now().isoformat(), exit_code)
     return exit_code
