@@ -21,7 +21,7 @@ Exit codes:
     2  invalid arguments (argparse)
 
 Exit 0 with a backup made also touches ~/.claude/logs/job-ok/com.tw-realestate.etl;
-TonyClaude's health_check reads its mtime as "last successful backup".
+its mtime = the last fully successful run that made a backup (read by TonyClaude's health_check).
 """
 
 import argparse
